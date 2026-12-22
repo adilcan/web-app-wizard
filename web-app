@@ -1,0 +1,695 @@
+#!/usr/bin/env python3
+"""web-app: add/remove browser games and sites as real GNOME apps.
+
+Every app opens in its own Chrome app window with its own data dir
+(~/.config/chrome-personal-apps/<slug>), full screen by default (F11 leaves it).
+Nothing is shared with your main Chrome (~/.config/google-chrome). The cache stays on disk, so
+games don't re-download each time (unlike incognito).
+One data dir per app because Chrome reads --start-fullscreen only when its process starts:
+an app opened into an already running Chrome would not go full screen.
+
+  web-app              GUI (GTK4/libadwaita): add an app (name, URL, icon, full screen), open or delete apps
+  web-app add NAME URL [ICON] [--windowed]
+  web-app edit SLUG [--name NAME] [--url URL] [--icon FILE|--site-icon] [--fullscreen|--windowed]
+  web-app rm SLUG
+  web-app list
+  web-app setup [--personal]   (re)create the "Web App Wizard" launcher; --personal also adds "Chrome (Personal)",
+                       a second everyday Chrome with its own data dir (~/.config/chrome-personal)
+  web-app adblock [SLUG|personal|all]   install uBlock Origin Lite (one click per data dir; default: all)
+
+Ad blocker: classic uBlock Origin no longer runs in Chrome (Manifest V2 removed), so it is uBlock
+Origin Lite from the Web Store. Each data dir needs its own install: we open the store page in that
+dir, the user clicks "Add to Chrome", and the window closes itself once the extension is on disk.
+"""
+import html.parser, io, os, re, shutil, subprocess, sys, time, unicodedata, urllib.parse, urllib.request
+
+HOME = os.path.expanduser("~")
+CHROME = shutil.which("google-chrome-stable") or shutil.which("google-chrome") or "/usr/bin/google-chrome-stable"
+DATA = f"{HOME}/.config/chrome-personal"
+APPDATA = f"{HOME}/.config/chrome-personal-apps"
+APPCACHE = f"{HOME}/.cache/chrome-personal-apps"   # Chrome keeps each profile's disk cache here, outside APPDATA
+APPS = f"{HOME}/.local/share/applications"
+ICONS = f"{HOME}/.local/share/icons/web-app"
+PREFIX = "webapp-"
+APP_ID = "lotus.WebAppWizard"
+# --class keeps normal windows of this Chrome on their own dock icon even when an app launch started the process
+# (app windows keep their own chrome-<url> id regardless)
+# --disable-dawn-features=tiered_adapter_limits: WebGPU sees the GPU's real limits (Chrome rounds them down,
+# e.g. to 16 vertex attributes on Intel Iris Xe, which is too few for some WebGPU games: their 3D scene stays black)
+BASE_FLAGS = [f"--user-data-dir={DATA}", "--no-first-run", "--no-default-browser-check", "--class=chrome-personal", "--disable-dawn-features=tiered_adapter_limits"]
+UBOL_ID = "ddkjiahejlhfcafbddmgiahcphecmpfh"   # uBlock Origin Lite
+UBOL_URL = f"https://chromewebstore.google.com/detail/{UBOL_ID}"
+UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0 Safari/537.36"
+
+
+def slugify(name):
+    s = name.replace("ı", "i").replace("İ", "I")
+    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9]+", "-", s).strip("-") or "app"
+
+
+def norm_url(u):
+    u = u.strip()
+    if not re.match(r"^https?://", u, re.I):
+        u = "https://" + u
+    p = urllib.parse.urlsplit(u)
+    if not p.hostname:
+        raise ValueError(f"invalid URL: {u}")
+    return u
+
+
+def wm_class(url):
+    # Chrome on Wayland names --app windows chrome-<host>_<path with / -> _>-<profile dir>
+    # (https://www.example.com/play/game.html?x=1 -> chrome-www.example.com__play_game.html-Default)
+    # and drops the port and the query: http://localhost:8123/?x=1 -> chrome-localhost__-Default
+    # (a mismatch leaves the window unmatched, so the taskbar shows the page's favicon instead of our icon)
+    p = urllib.parse.urlsplit(url)
+    return f"chrome-{p.hostname}_{(p.path or '/').replace('/', '_')}-Default"
+
+
+def exec_quote(arg):
+    # Desktop Entry spec: quote, escape " ` $ \ inside, and %% for a literal %
+    if re.fullmatch(r"[A-Za-z0-9_@%+=:,./-]+", arg):
+        q = arg
+    else:
+        q = '"' + re.sub(r'([\"`$\\])', r"\\\1", arg) + '"'
+    return q.replace("%", "%%")
+
+
+def to_png(data, dest):
+    from PIL import Image
+    im = Image.open(io.BytesIO(data))
+    if getattr(im, "n_frames", 1) > 1 or im.format == "ICO":   # ICO: take the largest size
+        sizes = getattr(im, "ico", None) and im.ico.sizes()
+        if sizes:
+            im.size = max(sizes)
+            im.load()
+    im = im.convert("RGBA")
+    im.thumbnail((256, 256))
+    im.save(dest, "PNG")
+
+
+class IconLinks(html.parser.HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.found = []
+
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        rel = (a.get("rel") or "").lower()
+        if tag == "link" and a.get("href") and ("icon" in rel):
+            size = 0
+            m = re.search(r"(\d+)x\d+", a.get("sizes") or "")
+            if m:
+                size = int(m.group(1))
+            elif "apple-touch-icon" in rel:
+                size = 180
+            self.found.append((size, a["href"]))
+        elif tag == "meta" and (a.get("property") or "").lower() == "og:image" and a.get("content"):
+            self.found.append((-1, a["content"]))   # last resort
+
+
+def fetch(url, limit=5_000_000):
+    req = urllib.request.Request(url, headers={"User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=10) as r:
+        return r.read(limit), r.geturl()
+
+
+def site_icon(url, dest):
+    """Best-effort: the site's own biggest icon (link rel=icon / apple-touch-icon / favicon.ico)."""
+    cands = []
+    try:
+        page, final = fetch(url, 2_000_000)
+        p = IconLinks()
+        p.feed(page.decode("utf-8", "replace"))
+        cands = [urllib.parse.urljoin(final, h) for _, h in sorted(p.found, reverse=True)]
+    except Exception:
+        final = url
+    s = urllib.parse.urlsplit(final)
+    cands.append(f"{s.scheme}://{s.netloc}/favicon.ico")
+    for c in cands:
+        try:
+            data, _ = fetch(c)
+            if c.lower().split("?")[0].endswith(".svg") or data.lstrip()[:5] in (b"<svg ", b"<?xml"):
+                with open(dest[:-4] + ".svg", "wb") as f:
+                    f.write(data)
+                return dest[:-4] + ".svg"
+            to_png(data, dest)
+            return dest
+        except Exception:
+            continue
+    return None
+
+
+def write_desktop(path, fields, actions=()):
+    lines = ["[Desktop Entry]", "Type=Application", "Version=1.5"]
+    lines += [f"{k}={v}" for k, v in fields.items()]
+    if actions:
+        lines.append("Actions=" + ";".join(a[0] for a in actions) + ";")
+    for aid, name, ex in actions:
+        lines += ["", f"[Desktop Action {aid}]", f"Name={name}", f"Exec={ex}"]
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.replace(tmp, path)
+
+
+def refresh():
+    subprocess.run(["update-desktop-database", APPS], capture_output=True)
+
+
+def make_icon(slug, url, icon=None):
+    """Icon file for an app: from the given image, else from the site. Returns its path or None."""
+    os.makedirs(ICONS, exist_ok=True)
+    base = f"{ICONS}/{slug}.png"
+    data = None
+    if icon:
+        with open(icon, "rb") as s:   # read first: the source may be the file we are about to replace
+            data = s.read()
+    for old in (base, base[:-4] + ".svg"):
+        if os.path.exists(old):
+            os.remove(old)
+    if data is None:
+        return site_icon(url, base)
+    if icon.lower().endswith(".svg"):
+        with open(base[:-4] + ".svg", "wb") as d:
+            d.write(data)
+        return base[:-4] + ".svg"
+    to_png(data, base)
+    return base
+
+
+def write_app(slug, name, url, icon_path, fullscreen):
+    flags = [CHROME, f"--user-data-dir={APPDATA}/{slug}", *BASE_FLAGS[1:]]
+    if fullscreen:
+        flags.append("--start-fullscreen")
+    exe = " ".join(exec_quote(a) for a in [*flags, f"--app={url}"])
+    write_desktop(f"{APPS}/{PREFIX}{slug}.desktop", {
+        "Name": name,
+        "Comment": f"{url}{' (full screen, F11 leaves it)' if fullscreen else ''}",
+        "Exec": exe,
+        "Icon": icon_path or "applications-games",
+        "StartupWMClass": wm_class(url),
+        "Categories": "Game;",
+        "Keywords": "web;game;",
+        "X-WebApp-URL": url,
+        "X-WebApp-Fullscreen": "true" if fullscreen else "false",
+        "StartupNotify": "true",
+    })
+    refresh()
+
+
+def add(name, url, icon=None, fullscreen=True):
+    url = norm_url(url)
+    slug = slugify(name)
+    os.makedirs(APPS, exist_ok=True)
+    icon_path = make_icon(slug, url, icon)
+    write_app(slug, name, url, icon_path, fullscreen)
+    return slug, icon_path
+
+
+def running(slug):
+    pat = f"--user-data-dir={re.escape(APPDATA)}/{re.escape(slug)}( |$)"
+    return subprocess.run(["pgrep", "-f", "--", pat], capture_output=True).returncode == 0
+
+
+ARCMENU_SCHEMAS = f"{HOME}/.local/share/gnome-shell/extensions/arcmenu@arcmenu.com/schemas"
+
+
+def repin(old_id, new_id):
+    """Keep dock favorites and ArcMenu pins pointing at an app whose .desktop id changed
+    (new_id None: the app is gone, drop its pins)."""
+    import ast
+    for cmd in (["gsettings"], ["gsettings", "--schemadir", ARCMENU_SCHEMAS]):
+        schema, key = ("org.gnome.shell", "favorite-apps") if len(cmd) == 1 else \
+                      ("org.gnome.shell.extensions.arcmenu", "pinned-apps")
+        if len(cmd) > 1 and not os.path.isdir(ARCMENU_SCHEMAS):
+            continue
+        r = subprocess.run([*cmd, "get", schema, key], capture_output=True, text=True)
+        if r.returncode or old_id not in r.stdout:
+            continue
+        txt = r.stdout.strip()
+        if txt.startswith("@"):
+            txt = txt.split(" ", 1)[1]
+        val = ast.literal_eval(txt)
+        if new_id is None:
+            val = [v for v in val if (v.get("id") if isinstance(v, dict) else v) != old_id]
+        else:
+            val = [({**v, "id": new_id} if v.get("id") == old_id else v) if isinstance(v, dict)
+                   else (new_id if v == old_id else v) for v in val]
+        subprocess.run([*cmd, "set", schema, key, repr(val)], capture_output=True)
+
+
+def edit(slug, name=None, url=None, icon=None, fullscreen=None, site_icon_again=False):
+    """Change an app. Logins and saves stay: a new name moves its data dir along with it."""
+    cur = next((a for a in apps() if a["slug"] == slug), None)
+    if not cur:
+        raise ValueError(f"no such app: {slug}")
+    name = (name or cur["name"]).strip()
+    url = norm_url(url) if url else cur["url"]
+    fullscreen = cur["fullscreen"] if fullscreen is None else fullscreen
+    icon_path = cur["icon"]
+    new = slugify(name)
+    if new != slug:
+        if os.path.exists(f"{APPS}/{PREFIX}{new}.desktop"):
+            raise ValueError(f"an app named {name} already exists")
+        if running(slug):
+            raise ValueError(f"close {cur['name']} first, then rename it")
+        if os.path.isdir(f"{APPDATA}/{slug}"):
+            os.rename(f"{APPDATA}/{slug}", f"{APPDATA}/{new}")
+        shutil.rmtree(f"{APPCACHE}/{slug}", ignore_errors=True)   # only a cache: Chrome refills it
+        for ext in (".png", ".svg"):
+            if os.path.exists(f"{ICONS}/{slug}{ext}"):
+                os.rename(f"{ICONS}/{slug}{ext}", f"{ICONS}/{new}{ext}")
+                if icon_path == f"{ICONS}/{slug}{ext}":
+                    icon_path = f"{ICONS}/{new}{ext}"
+        os.remove(f"{APPS}/{PREFIX}{slug}.desktop")
+        repin(f"{PREFIX}{slug}.desktop", f"{PREFIX}{new}.desktop")
+    if icon or site_icon_again:
+        icon_path = make_icon(new, url, icon) or icon_path
+    write_app(new, name, url, icon_path, fullscreen)
+    return new, icon_path
+
+
+def apps():
+    out = []
+    for f in sorted(os.listdir(APPS)) if os.path.isdir(APPS) else []:
+        if f.startswith(PREFIX) and f.endswith(".desktop"):
+            d = {}
+            for line in open(f"{APPS}/{f}"):
+                if "=" in line and not line.startswith("["):
+                    k, v = line.rstrip("\n").split("=", 1)
+                    d.setdefault(k, v)
+            out.append({"slug": f[len(PREFIX):-8], "name": d.get("Name", "?"), "url": d.get("X-WebApp-URL", ""),
+                        "icon": d.get("Icon", ""), "fullscreen": d.get("X-WebApp-Fullscreen") == "true"})
+    return out
+
+
+def rm(slug):
+    p = f"{APPS}/{PREFIX}{slug}.desktop"
+    if not os.path.exists(p):
+        raise SystemExit(f"no such app: {slug}")
+    os.remove(p)
+    for ext in (".png", ".svg"):
+        if os.path.exists(f"{ICONS}/{slug}{ext}"):
+            os.remove(f"{ICONS}/{slug}{ext}")
+    if os.path.isdir(f"{APPDATA}/{slug}"):
+        shutil.rmtree(f"{APPDATA}/{slug}")    # its cookies/saves/cache go with it
+    shutil.rmtree(f"{APPCACHE}/{slug}", ignore_errors=True)
+    repin(f"{PREFIX}{slug}.desktop", None)
+    refresh()
+
+
+def has_adblock(datadir):
+    return os.path.isdir(f"{datadir}/Default/Extensions/{UBOL_ID}")
+
+
+def install_adblock(datadir, timeout=600, log=print):
+    """Open the uBO Lite store page in this data dir; wait for the user's click; close our window."""
+    if has_adblock(datadir):
+        return True
+    p = subprocess.Popen([CHROME, f"--user-data-dir={datadir}", *BASE_FLAGS[1:], "--new-window", UBOL_URL],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    start = time.time()
+    forwarded = False      # that Chrome was already running: our process hands over and exits at once
+    while time.time() - start < timeout:
+        if has_adblock(datadir):
+            time.sleep(3)  # let Chrome write its prefs
+            if not forwarded and p.poll() is None:
+                p.terminate()   # only the Chrome we started; SIGTERM = clean shutdown
+            return True
+        if p.poll() is not None and not forwarded:
+            if time.time() - start < 8:
+                forwarded = True
+            else:
+                log("window closed without installing")
+                return False
+        time.sleep(1)
+    log("timed out")
+    return False
+
+
+def adblock_targets(which="all"):
+    personal = [("personal", "Chrome (Personal)", DATA)] if os.path.exists(f"{APPS}/chrome-personal.desktop") else []
+    t = personal + [(a["slug"], a["name"], f"{APPDATA}/{a['slug']}") for a in apps()]
+    if which != "all":
+        t = [x for x in t if x[0] == which]
+        if not t:
+            raise SystemExit(f"no such app: {which}")
+    return t
+
+
+def setup_personal():
+    os.makedirs(ICONS, exist_ok=True)
+    # distinct dock icon for the personal Chrome: the Chrome logo, hue-rotated
+    from PIL import Image
+    src = "/usr/share/icons/hicolor/256x256/apps/google-chrome.png"   # from the Google Chrome package
+    im = Image.open(src).convert("RGBA")
+    r, g, b, a = im.split()
+    hsv = Image.merge("RGB", (r, g, b)).convert("HSV")
+    h, s, v = hsv.split()
+    h = h.point(lambda x: (x + 150) % 256)
+    out = Image.merge("HSV", (h, s, v)).convert("RGB")
+    out.putalpha(a)
+    out.save(f"{ICONS}/chrome-personal.png")
+    chrome = " ".join(exec_quote(a) for a in [CHROME, *BASE_FLAGS])
+    write_desktop(f"{APPS}/chrome-personal.desktop", {
+        "Name": "Chrome (Personal)",
+        "GenericName": "Personal web browser",
+        "Comment": "Chrome fully separate from your main Chrome (own cookies, logins, cache)",
+        "Exec": chrome + " %U",
+        "Icon": f"{ICONS}/chrome-personal.png",
+        "StartupWMClass": "chrome-personal",
+        "Categories": "Network;WebBrowser;",
+        "StartupNotify": "true",
+    }, actions=[("new-window", "New Window", chrome + " --new-window")])
+
+
+def setup(personal=False):
+    os.makedirs(APPS, exist_ok=True)
+    if personal:
+        setup_personal()
+    write_desktop(f"{APPS}/{APP_ID}.desktop", {
+        "Name": "Web App Wizard",
+        "Comment": "Add a browser game or site as an app, or remove one",
+        "Exec": exec_quote(os.path.realpath(__file__)),
+        "Icon": "applications-internet",
+        "StartupWMClass": APP_ID,
+        "Categories": "Utility;",
+        "Keywords": "web;app;game;add;",
+    })
+    refresh()
+
+
+def gui():
+    import threading
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gio, GLib, Gtk
+
+    class Win(Adw.ApplicationWindow):
+        def __init__(self, app):
+            super().__init__(application=app, title="Web App Wizard", default_width=560, default_height=720)
+            self.icon_file = None
+            self.rows = []
+            self.toasts = Adw.ToastOverlay()
+            view = Adw.ToolbarView()
+            view.add_top_bar(Adw.HeaderBar())
+            page = Adw.PreferencesPage()
+            view.set_content(page)
+            self.toasts.set_child(view)
+            self.set_content(self.toasts)
+
+            new = Adw.PreferencesGroup(title="New app",
+                                       description="Opens in its own Chrome window, separate from your main Chrome")
+            self.name = Adw.EntryRow(title="Name")
+            self.url = Adw.EntryRow(title="URL")
+            self.icon_row = Adw.ActionRow(title="Icon", subtitle="Optional: the site's own icon is used if empty")
+            self.preview = Gtk.Image(icon_name="applications-games", pixel_size=40)
+            self.icon_row.add_prefix(self.preview)
+            clear = Gtk.Button(icon_name="edit-clear-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Remove icon")
+            clear.add_css_class("flat")
+            clear.connect("clicked", lambda *_: self.set_icon(None))
+            choose = Gtk.Button(label="Choose…", valign=Gtk.Align.CENTER)
+            choose.connect("clicked", self.choose_icon)
+            self.icon_row.add_suffix(clear)
+            self.icon_row.add_suffix(choose)
+            self.fs = Adw.SwitchRow(title="Open full screen", subtitle="F11 leaves full screen", active=True)
+            self.ab = Adw.SwitchRow(title="Block ads", active=True,
+                                    subtitle="Installs uBlock Origin Lite: click “Add to Chrome” in the window that opens")
+            for w in (self.name, self.url, self.icon_row, self.fs, self.ab):
+                new.add(w)
+            self.add_btn = Gtk.Button(label="Add app", halign=Gtk.Align.CENTER, margin_top=16)
+            self.add_btn.add_css_class("suggested-action")
+            self.add_btn.add_css_class("pill")
+            self.add_btn.connect("clicked", self.on_add)
+            new.add(self.add_btn)
+            page.add(new)
+            self.list = Adw.PreferencesGroup(title="Your apps")
+            page.add(self.list)
+            self.reload()
+
+        def toast(self, text):
+            self.toasts.add_toast(Adw.Toast(title=GLib.markup_escape_text(text), timeout=4))
+
+        def set_icon(self, path):
+            self.icon_file = path
+            if path:
+                self.preview.set_from_file(path)
+                self.icon_row.set_subtitle(GLib.markup_escape_text(os.path.basename(path)))
+            else:
+                self.preview.set_from_icon_name("applications-games")
+                self.icon_row.set_subtitle("Optional: the site's own icon is used if empty")
+
+        def choose_icon(self, *_):
+            self.pick_image(self.set_icon)
+
+        def pick_image(self, callback):
+            f = Gtk.FileFilter(name="Images")
+            f.add_mime_type("image/*")
+            filters = Gio.ListStore.new(Gtk.FileFilter)
+            filters.append(f)
+            dlg = Gtk.FileDialog(title="Choose an icon", filters=filters, default_filter=f)
+            pics = os.path.join(HOME, "Pictures")
+            if os.path.isdir(pics):
+                dlg.set_initial_folder(Gio.File.new_for_path(pics))
+
+            def done(d, res):
+                try:
+                    callback(d.open_finish(res).get_path())
+                except GLib.Error:
+                    pass   # cancelled
+            dlg.open(self, None, done)
+
+        def edit_dialog(self, it):
+            d = Adw.Dialog(title=f"Edit {it['name']}", content_width=500)
+            tv = Adw.ToolbarView()
+            tv.add_top_bar(Adw.HeaderBar())
+            page = Adw.PreferencesPage()
+            grp = Adw.PreferencesGroup(description="Logins and saves are kept, also when you rename it")
+            name = Adw.EntryRow(title="Name", text=it["name"])
+            url = Adw.EntryRow(title="URL", text=it["url"])
+            icon_row = Adw.ActionRow(title="Icon", subtitle="Unchanged")
+            preview = Gtk.Image(pixel_size=40)
+            if it["icon"].startswith("/") and os.path.exists(it["icon"]):
+                preview.set_from_file(it["icon"])
+            else:
+                preview.set_from_icon_name(it["icon"] or "applications-games")
+            icon_row.add_prefix(preview)
+            state = {"icon": None, "site": False}
+
+            def picked(path):
+                state.update(icon=path, site=False)
+                preview.set_from_file(path)
+                icon_row.set_subtitle(GLib.markup_escape_text(os.path.basename(path)))
+
+            def from_site(*_):
+                state.update(icon=None, site=True)
+                icon_row.set_subtitle("Taken from the site when you save")
+            site = Gtk.Button(icon_name="view-refresh-symbolic", valign=Gtk.Align.CENTER,
+                              tooltip_text="Use the site's own icon")
+            site.add_css_class("flat")
+            site.connect("clicked", from_site)
+            choose = Gtk.Button(label="Choose…", valign=Gtk.Align.CENTER)
+            choose.connect("clicked", lambda *_: self.pick_image(picked))
+            icon_row.add_suffix(site)
+            icon_row.add_suffix(choose)
+            fs = Adw.SwitchRow(title="Open full screen", subtitle="F11 leaves full screen", active=it["fullscreen"])
+            for w in (name, url, icon_row, fs):
+                grp.add(w)
+            save = Gtk.Button(label="Save", halign=Gtk.Align.CENTER, margin_top=16)
+            save.add_css_class("suggested-action")
+            save.add_css_class("pill")
+            grp.add(save)
+            page.add(grp)
+            tv.set_content(page)
+            d.set_child(tv)
+
+            def on_save(*_):
+                n, u = name.get_text().strip(), url.get_text().strip()
+                if not n or not u:
+                    self.toast("Name and URL are required")
+                    return
+                save.set_sensitive(False)
+                save.set_label("Saving…")
+                was_running = running(it["slug"])
+
+                def work():
+                    try:
+                        edit(it["slug"], name=n, url=u, icon=state["icon"], fullscreen=fs.get_active(),
+                             site_icon_again=state["site"])
+                        msg = f"Saved {n}" + (" (applies the next time you open it)" if was_running else "")
+                        ok = True
+                    except Exception as e:
+                        msg, ok = f"Could not save: {e}", False
+                    GLib.idle_add(finish, msg, ok)
+
+                def finish(msg, ok):
+                    self.toast(msg)
+                    if ok:
+                        d.close()
+                        self.reload()
+                    else:
+                        save.set_sensitive(True)
+                        save.set_label("Save")
+                    return False
+                threading.Thread(target=work, daemon=True).start()
+            save.connect("clicked", on_save)
+            d.present(self)
+
+        def reload(self):
+            for r in self.rows:
+                self.list.remove(r)
+            self.rows = []
+            items = apps()
+            self.list.set_description(None if items else "None yet. Add one above.")
+            for it in items:
+                row = Adw.ActionRow(title=it["name"], subtitle=it["url"], use_markup=False)
+                icon = it["icon"]
+                img = Gtk.Image(pixel_size=32)
+                if icon.startswith("/") and os.path.exists(icon):
+                    img.set_from_file(icon)
+                else:
+                    img.set_from_icon_name(icon or "applications-games")
+                row.add_prefix(img)
+                play = Gtk.Button(icon_name="media-playback-start-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Open")
+                play.add_css_class("flat")
+                play.connect("clicked", lambda _b, slug=it["slug"]: self.launch(slug))
+                if not has_adblock(f"{APPDATA}/{it['slug']}"):
+                    shield = Gtk.Button(icon_name="security-high-symbolic", valign=Gtk.Align.CENTER,
+                                        tooltip_text="Install the ad blocker (uBlock Origin Lite)")
+                    shield.add_css_class("flat")
+                    shield.connect("clicked", lambda _b, i=it: self.adblock(i["slug"], i["name"]))
+                    row.add_suffix(shield)
+                pen = Gtk.Button(icon_name="document-edit-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Edit")
+                pen.add_css_class("flat")
+                pen.connect("clicked", lambda _b, i=it: self.edit_dialog(i))
+                row.add_suffix(pen)
+                trash = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Delete")
+                trash.add_css_class("flat")
+                trash.connect("clicked", lambda _b, i=it: self.confirm_delete(i))
+                row.add_suffix(play)
+                row.add_suffix(trash)
+                self.list.add(row)
+                self.rows.append(row)
+
+        def adblock(self, slug, name):
+            self.toast(f"Click “Add to Chrome” in the new window for {name}; it closes by itself")
+
+            def work():
+                ok = install_adblock(f"{APPDATA}/{slug}", log=lambda *_: None)
+                GLib.idle_add(lambda: (self.reload(), self.toast(
+                    f"Ad blocker on for {name}" if ok else f"Ad blocker not installed for {name}"), False)[-1])
+            threading.Thread(target=work, daemon=True).start()
+
+        def launch(self, slug):
+            info = Gio.DesktopAppInfo.new_from_filename(f"{APPS}/{PREFIX}{slug}.desktop")
+            if info:
+                info.launch([], None)
+
+        def confirm_delete(self, it):
+            d = Adw.AlertDialog(heading=f"Delete {it['name']}?",
+                                body="Its logins, saves and cache are deleted too.")
+            d.add_response("cancel", "Cancel")
+            d.add_response("delete", "Delete")
+            d.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+            d.set_default_response("cancel")
+
+            def done(dlg, res):
+                if dlg.choose_finish(res) == "delete":
+                    rm(it["slug"])
+                    self.reload()
+                    self.toast(f"Deleted {it['name']}")
+            d.choose(self, None, done)
+
+        def on_add(self, *_):
+            name, url = self.name.get_text().strip(), self.url.get_text().strip()
+            if not name or not url:
+                self.toast("Name and URL are required")
+                return
+            if os.path.exists(f"{APPS}/{PREFIX}{slugify(name)}.desktop"):
+                self.toast(f"An app named {name} already exists")
+                return
+            self.add_btn.set_sensitive(False)
+            self.add_btn.set_label("Adding…")
+            icon, fs, ab = self.icon_file, self.fs.get_active(), self.ab.get_active()
+
+            def work():
+                slug = None
+                try:
+                    slug, ip = add(name, url, icon, fullscreen=fs)
+                    msg = f"Added {name}. Find it in Apps; right-click its dock icon → Pin to Dash"
+                    if not ip:
+                        msg += " (no icon found, using a default)"
+                except Exception as e:
+                    msg = f"Could not add {name}: {e}"
+                GLib.idle_add(finish, msg, slug if ab and msg.startswith("Added") else None)
+
+            def finish(msg, ab_slug):
+                self.add_btn.set_sensitive(True)
+                self.add_btn.set_label("Add app")
+                if msg.startswith("Added"):
+                    self.name.set_text("")
+                    self.url.set_text("")
+                    self.set_icon(None)
+                    self.fs.set_active(True)
+                    self.ab.set_active(True)
+                    self.reload()
+                self.toast(msg)
+                if ab_slug:
+                    self.adblock(ab_slug, name)
+                return False
+            threading.Thread(target=work, daemon=True).start()
+
+    app = Adw.Application(application_id=APP_ID)
+    app.connect("activate", lambda a: (a.get_active_window() or Win(a)).present())
+    app.run([])
+
+
+def main():
+    a = sys.argv[1:]
+    if not a:
+        return gui()
+    if a[0] == "add" and 3 <= len(a) <= 5:
+        fs = "--windowed" not in a
+        rest = [x for x in a[3:] if x != "--windowed"]
+        print(add(a[1], a[2], rest[0] if rest else None, fullscreen=fs))
+    elif a[0] == "edit" and len(a) >= 3:
+        kw, rest = {}, a[2:]
+        while rest:
+            k = rest.pop(0)
+            if k in ("--name", "--url", "--icon") and rest:
+                kw[k[2:]] = rest.pop(0)
+            elif k in ("--fullscreen", "--windowed"):
+                kw["fullscreen"] = k == "--fullscreen"
+            elif k == "--site-icon":
+                kw["site_icon_again"] = True
+            else:
+                print(__doc__)
+                sys.exit(2)
+        print(edit(a[1], **kw))
+    elif a[0] == "rm" and len(a) == 2:
+        rm(a[1])
+    elif a[0] == "list":
+        for it in apps():
+            print(f"{it['slug']} | {it['name']} | {it['url']}{' | fullscreen' if it['fullscreen'] else ''}")
+    elif a[0] == "setup" and a[1:] in ([], ["--personal"]):
+        setup(personal=len(a) == 2)
+    elif a[0] == "adblock" and len(a) <= 2:
+        for slug, name, d in adblock_targets(a[1] if len(a) == 2 else "all"):
+            if has_adblock(d):
+                print(f"{name}: already on")
+                continue
+            print(f"{name}: click “Add to Chrome” in the window that opened (it closes by itself)…", flush=True)
+            print(f"{name}: {'on' if install_adblock(d, log=lambda m, n=name: print(f'{n}: {m}')) else 'NOT installed'}", flush=True)
+    else:
+        print(__doc__)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except ValueError as e:
+        sys.exit(f"web-app: {e}")
